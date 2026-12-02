@@ -1,0 +1,38 @@
+# Local development stack.
+# Uses a MongoDB 5.0 container as a stand-in for Amazon DocumentDB (5.0-compatible API),
+# so you can run everything without AWS. To point the backend at a real DocumentDB
+# cluster, see "Run with Docker against DocumentDB" in README.md.
+
+services:
+  mongo:
+    image: mongo:5.0
+    container_name: todo-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+
+  backend:
+    build: ./backend
+    container_name: todo-backend
+    environment:
+      PORT: 5000
+      MONGODB_URI: mongodb://mongo:27017
+      DB_NAME: todoapp
+      DB_TLS: "false"
+      CORS_ORIGIN: "*"
+    ports:
+      - "5000:5000"
+    depends_on:
+      - mongo
+
+  frontend:
+    build: ./frontend
+    container_name: todo-frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+
+volumes:
+  mongo-data:
