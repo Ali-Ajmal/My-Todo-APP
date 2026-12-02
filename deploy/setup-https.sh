@@ -59,3 +59,5 @@ sudo certbot renew --cert-name "$CERT_NAME" --dry-run
 echo
 sudo certbot certificates --cert-name "$CERT_NAME"
 echo "Done. Deploy the HTTPS Nginx config (push to main) to start serving https://$IP"
+
+

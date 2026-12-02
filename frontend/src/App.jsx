@@ -74,7 +74,7 @@ export default function App() {
     <main className="app">
       <header>
         <h1>To-Do</h1>
-        <p className="subtitle">React · Express · Amazon DocumentDB</p>
+        <p className="subtitle">Do not forget your daily tasks!</p>
       </header>
 
       <section className="card">
