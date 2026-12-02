@@ -172,6 +172,7 @@ jobs:
 
       - name: Public health check
         run: |
-          curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "http://$EC2_HOST/health"
+          # Real certificate check (no -k): fails if the HTTPS certificate is missing, invalid or expired
+          curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "https://$EC2_HOST/health"
           echo
-          echo "### Deployed \`${TAG::7}\` to http://$EC2_HOST" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Deployed \`${TAG::7}\` to https://$EC2_HOST" >> "$GITHUB_STEP_SUMMARY"

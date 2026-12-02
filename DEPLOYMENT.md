@@ -56,6 +56,18 @@ ssh -i path/to/key.pem ubuntu@<ELASTIC_IP> "bash setup-ec2.sh"
 > On Windows, if ssh complains the key permissions are "too open", run (PowerShell):
 > `icacls path\to\key.pem /inheritance:r /grant:r "$($env:USERNAME):R"`
 
+### Step 2b: HTTPS with a Let's Encrypt certificate for the IP (once)
+
+```bash
+scp -i path/to/key.pem deploy/setup-https.sh ubuntu@<ELASTIC_IP>:~
+ssh -i path/to/key.pem ubuntu@<ELASTIC_IP> "bash setup-https.sh <ELASTIC_IP>"
+```
+
+This installs certbot, gets a certificate for the bare IP (Let's Encrypt's short-lived profile,
+~6 days) and sets up automatic renewal (twice-daily timer, renews when 3 days are left, reloads Nginx).
+Run it **before the first deploy**: the Nginx config in the repo serves HTTPS and needs the certificate.
+Port 443 must be open in the security group, and port 80 too (renewals and the HTTP→HTTPS redirect).
+
 ## Step 3: Allow the server to reach MongoDB Atlas
 
 Atlas → **Network Access → Add IP Address** → enter the Elastic IP.
@@ -88,7 +100,7 @@ Settings → **Branches → Add branch ruleset** (or *branch protection rule*) f
 ## Step 6: First deploy
 
 Push this code to `main` (or merge a PR into it). Then watch **Actions** → *CI/CD*.
-When it's green, open `http://<ELASTIC_IP>`; `http://<ELASTIC_IP>/health` shows the deployed commit:
+When it's green, open `https://<ELASTIC_IP>`; `https://<ELASTIC_IP>/health` shows the deployed commit:
 
 ```json
 {"status":"ok","db":"up","version":"<commit sha>"}
@@ -146,4 +158,4 @@ bash /opt/todo-app/deploy.sh $(cat /opt/todo-app/previous_tag) ghcr.io/<owner>/<
 | `permission denied ... docker.sock` | `setup-ec2.sh` added the user to the `docker` group; reboot the instance once. |
 | Health check fails with `db: down` | Atlas IP access list (Step 3) or a wrong `MONGODB_URI` secret. Logs: see the deploy step output. |
 | `denied` when pulling from ghcr.io | The workflow needs `packages: read`/`write` (already set). In repo Settings → Actions → General, keep "Read and write permissions" or the defaults. |
-| Public health check fails but deploy step passed | Security group is missing inbound port 80. |
+| Public health check fails but deploy step passed | Security group is missing inbound port 443, or the HTTPS certificate expired: `sudo certbot renew` on the server. |

@@ -19,7 +19,11 @@ cd "$APP_DIR"
 COMPOSE_FILE="$APP_DIR/docker-compose.prod.yml"
 CURRENT_FILE="$APP_DIR/current_tag"
 PREVIOUS_FILE="$APP_DIR/previous_tag"
-HEALTH_URL="http://localhost/health"
+# Checked over HTTPS through Nginx, the same path users take. -k is needed only because the
+# certificate is issued for the public IP, not "localhost"; the workflow's public health check
+# verifies the certificate itself.
+BASE_URL="https://localhost"
+HEALTH_URL="$BASE_URL/health"
 HEALTH_RETRIES=30   # x 2s = 60s
 HEALTH_DELAY=2
 
@@ -39,9 +43,9 @@ health_check() {
   log "Health check: waiting for $HEALTH_URL to report version $tag"
   for ((i = 1; i <= HEALTH_RETRIES; i++)); do
     local body
-    body="$(curl -fsS --max-time 3 "$HEALTH_URL" 2>/dev/null || true)"
+    body="$(curl -fsSk --max-time 3 "$HEALTH_URL" 2>/dev/null || true)"
     if [[ "$body" == *"\"status\":\"ok\""* && "$body" == *"\"version\":\"$tag\""* ]] \
-       && curl -fsS --max-time 3 http://localhost/ 2>/dev/null | grep -q 'id="root"'; then
+       && curl -fsSk --max-time 3 "$BASE_URL/" 2>/dev/null | grep -q 'id="root"'; then
       log "Healthy after $i attempt(s): $body"
       return 0
     fi
