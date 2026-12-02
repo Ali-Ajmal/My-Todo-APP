@@ -10,6 +10,8 @@ A full-stack to-do list application:
 
 Features: add, edit (double-click), complete/uncomplete, delete, filter (All / Active / Completed), clear completed, health check endpoint, Docker setup.
 
+**CI/CD:** GitHub Actions runs the tests on every push and pull request. Merging to `main` deploys to an AWS EC2 instance behind Nginx, with a `/health` check and automatic rollback. Setup steps are in **[DEPLOYMENT.md](DEPLOYMENT.md)**.
+
 ---
 
 ## Architecture

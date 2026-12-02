@@ -36,7 +36,7 @@ router.get('/', async (req, res) => {
   else if (status === 'completed') filter.completed = true;
   else if (status !== 'all') return res.status(400).json({ error: 'status must be all, active or completed' });
 
-  const docs = await todos().find(filter).sort({ createdAt: -1 }).toArray();
+  const docs = await todos().find(filter).sort({ createdAt: -1, _id: -1 }).toArray();
   res.json(docs.map(toApi));
 });
 

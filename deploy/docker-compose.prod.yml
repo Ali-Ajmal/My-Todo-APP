@@ -1,0 +1,26 @@
+# Production stack on the EC2 instance. Used by deploy.sh; not meant for local use.
+# Images are built by GitHub Actions and pulled from GitHub Container Registry (ghcr.io).
+#   IMAGE_PREFIX  e.g. ghcr.io/ali-ajmal/my-todo-app
+#   TAG           the git commit SHA being deployed
+# Ports are bound to 127.0.0.1 so the only public entry point is the host's Nginx (port 80).
+
+name: todo-app
+
+services:
+  backend:
+    image: ${IMAGE_PREFIX}/todo-backend:${TAG}
+    restart: unless-stopped
+    env_file: app.env
+    environment:
+      PORT: 5000
+      APP_VERSION: ${TAG}
+    ports:
+      - "127.0.0.1:5000:5000"
+
+  frontend:
+    image: ${IMAGE_PREFIX}/todo-frontend:${TAG}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      - backend
