@@ -129,8 +129,13 @@ jobs:
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          # Strip Windows line endings (CRLF) that sneak in when the key is copied on Windows
+          printf '%s\n' "$EC2_SSH_KEY" | tr -d '\r' > ~/.ssh/ec2_key
           chmod 600 ~/.ssh/ec2_key
+          if ! ssh-keygen -y -f ~/.ssh/ec2_key > /dev/null; then
+            echo "::error::EC2_SSH_KEY is not a valid private key. Re-create the secret with the full .pem contents (including the BEGIN/END lines)."
+            exit 1
+          fi
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
           cat >> ~/.ssh/config <<EOF
           Host ec2
