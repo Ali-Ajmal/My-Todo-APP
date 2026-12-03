@@ -1,12 +1,14 @@
 name: CI/CD
 
 # Tests run on every push and pull request.
-# A push to main (e.g. merging a PR) also builds Docker images and deploys them to EC2.
+# A push to main (e.g. merging a PR) also builds the Docker images and pushes them to ghcr.io.
+# Deploying is NOT done here: when this workflow succeeds on main, the "Infrastructure"
+# workflow (infra.yml) starts and deploys the images to dev, then prod after approval.
 on:
   push:
     branches: ["**"]
   pull_request:
-  workflow_dispatch: # "Run workflow" button: re-runs tests and, on main, redeploys
+  workflow_dispatch: # "Run workflow" button: re-runs tests and, on main, rebuilds and redeploys
 
 permissions:
   contents: read
@@ -102,77 +104,3 @@ jobs:
           tags: ${{ steps.vars.outputs.image_prefix }}/todo-frontend:${{ github.sha }}
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend
-
-  deploy:
-    name: Deploy to EC2
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: production
-    # Never run two deploys at once; queue them instead
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: read
-    env:
-      EC2_HOST: ${{ secrets.EC2_HOST }}
-      EC2_USER: ${{ secrets.EC2_USER }}
-      IMAGE_PREFIX: ${{ needs.build.outputs.image_prefix }}
-      TAG: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Configure SSH
-        env:
-          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-        run: |
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          # Strip Windows line endings (CRLF) that sneak in when the key is copied on Windows
-          printf '%s\n' "$EC2_SSH_KEY" | tr -d '\r' > ~/.ssh/ec2_key
-          chmod 600 ~/.ssh/ec2_key
-          if ! ssh-keygen -y -f ~/.ssh/ec2_key > /dev/null; then
-            echo "::error::EC2_SSH_KEY is not a valid private key. Re-create the secret with the full .pem contents (including the BEGIN/END lines)."
-            exit 1
-          fi
-          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          cat >> ~/.ssh/config <<EOF
-          Host ec2
-            HostName $EC2_HOST
-            User $EC2_USER
-            IdentityFile ~/.ssh/ec2_key
-            BatchMode yes
-            ServerAliveInterval 15
-          EOF
-
-      - name: Upload deploy files
-        run: scp -r deploy/docker-compose.prod.yml deploy/deploy.sh deploy/nginx ec2:/opt/todo-app/
-
-      - name: Write app environment file
-        env:
-          MONGODB_URI: ${{ secrets.MONGODB_URI }}
-        run: |
-          {
-            printf "MONGODB_URI='%s'\n" "$MONGODB_URI"
-            echo "DB_NAME=todoapp"
-            echo "NODE_ENV=production"
-          } | ssh ec2 'umask 077 && cat > /opt/todo-app/app.env'
-
-      - name: Deploy (health check + automatic rollback)
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "$GHCR_TOKEN" | ssh ec2 "docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin" >/dev/null
-          set +e
-          ssh ec2 "bash /opt/todo-app/deploy.sh '$TAG' '$IMAGE_PREFIX'"
-          status=$?
-          ssh ec2 "docker logout ghcr.io" >/dev/null
-          exit $status
-
-      - name: Public health check
-        run: |
-          # Real certificate check (no -k): fails if the HTTPS certificate is missing, invalid or expired
-          curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "https://$EC2_HOST/health"
-          echo
-          echo "### Deployed \`${TAG::7}\` to https://$EC2_HOST" >> "$GITHUB_STEP_SUMMARY"

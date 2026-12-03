@@ -1,8 +1,9 @@
 name: Infrastructure
 
-# Pull request -> check the code and show the Terraform plan for dev and prod (changes nothing)
-# Push to main -> build/update dev automatically, then prod after a manual approval
-# Run workflow -> build ("up") or delete ("down") one environment on demand
+# Pull request    -> check the code and show the Terraform plan for dev and prod (changes nothing)
+# CI/CD succeeded  -> build/update dev automatically, then prod after a manual approval
+#  on main            (CI/CD = tests + image build; this workflow is chained after it)
+# Run workflow     -> build ("up") or delete ("down") one environment on demand
 on:
   pull_request:
     paths:
@@ -10,13 +11,12 @@ on:
       - "scripts/env.sh"
       - ".github/workflows/infra.yml"
       - ".github/actions/setup-infra/**"
-  push:
+  # Chained after the app pipeline: runs when "CI/CD" finishes on main, so every merge
+  # (app code OR infra code) is deployed, and only after its tests passed and images exist.
+  workflow_run:
+    workflows: ["CI/CD"]
+    types: [completed]
     branches: [main]
-    paths:
-      - "infra/**"
-      - "scripts/env.sh"
-      - ".github/workflows/infra.yml"
-      - ".github/actions/setup-infra/**"
   workflow_dispatch:
     inputs:
       action:
@@ -40,6 +40,9 @@ env:
   TF_IN_AUTOMATION: "true" # shorter output, no "now run terraform apply" hints
   TF_CLI_ARGS: "-no-color" # readable logs (no colour escape codes)
   APP_IMAGE_PREFIX: ghcr.io/ali-ajmal/my-todo-app
+  # The commit to deploy. For workflow_run, github.sha is the LATEST commit on main,
+  # which may be newer than the one CI/CD just tested, so use the tested commit instead.
+  DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 defaults:
   run:
@@ -49,10 +52,14 @@ jobs:
   # ------------------------------------------------------------------ no AWS access
   check:
     name: Lint & validate
+    # After a FAILED CI/CD run there is nothing to deploy: stop the whole workflow here.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -102,6 +109,8 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - uses: ./.github/actions/setup-infra
         with:
@@ -124,7 +133,7 @@ jobs:
     name: Deploy dev
     needs: check
     if: >-
-      github.event_name == 'push' ||
+      github.event_name == 'workflow_run' ||
       (github.event_name == 'workflow_dispatch' && inputs.action == 'up' && inputs.environment == 'dev')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -141,6 +150,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - uses: ./.github/actions/setup-infra
         with:
@@ -149,38 +160,38 @@ jobs:
           ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
           terraform-version: ${{ env.TERRAFORM_VERSION }}
 
-      # The CI/CD workflow builds the app images for this commit at the same time.
-      # Wait for them rather than deploying an image that doesn't exist yet.
+      # Safety net: CI/CD should already have pushed this commit's images, but a manual
+      # run could point at a commit whose build failed or is still running.
       - name: Wait for this commit's app images
         run: |
           for i in $(seq 1 60); do
-            if docker manifest inspect "$APP_IMAGE_PREFIX/todo-backend:$GITHUB_SHA" > /dev/null 2>&1 &&
-               docker manifest inspect "$APP_IMAGE_PREFIX/todo-frontend:$GITHUB_SHA" > /dev/null 2>&1; then
-              echo "Images for ${GITHUB_SHA::7} are ready"; exit 0
+            if docker manifest inspect "$APP_IMAGE_PREFIX/todo-backend:$DEPLOY_SHA" > /dev/null 2>&1 &&
+               docker manifest inspect "$APP_IMAGE_PREFIX/todo-frontend:$DEPLOY_SHA" > /dev/null 2>&1; then
+              echo "Images for ${DEPLOY_SHA::7} are ready"; exit 0
             fi
             echo "Waiting for images ($i/60)..."; sleep 15
           done
-          echo "::error::No app images for $GITHUB_SHA after 15 minutes. Did the CI/CD workflow fail?"
+          echo "::error::No app images for $DEPLOY_SHA after 15 minutes. Did the CI/CD workflow fail?"
           exit 1
 
       - name: Build / update dev
         id: up
         env:
           ADMIN_SSH_CIDR: ${{ secrets.ADMIN_SSH_CIDR }}
-          APP_IMAGE_TAG: ${{ github.sha }}
+          APP_IMAGE_TAG: ${{ env.DEPLOY_SHA }}
         run: |
           scripts/env.sh up dev --yes
           ip="$(terraform -chdir=infra/terraform output -raw public_ip)"
           echo "url=http://$ip" >> "$GITHUB_OUTPUT"
-          echo "### dev is live at http://$ip (version \`${GITHUB_SHA::7}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### dev is live at http://$ip (version \`${DEPLOY_SHA::7}\`)" >> "$GITHUB_STEP_SUMMARY"
 
   prod:
     name: Deploy prod
     needs: [check, dev]
-    # Push: only after dev succeeded. Manual run: dev is skipped, so check it explicitly.
+    # After CI/CD: only once dev succeeded. Manual run: dev is skipped, so check it explicitly.
     if: >-
       !cancelled() && needs.check.result == 'success' && (
-        (github.event_name == 'push' && needs.dev.result == 'success') ||
+        (github.event_name == 'workflow_run' && needs.dev.result == 'success') ||
         (github.event_name == 'workflow_dispatch' && inputs.action == 'up' && inputs.environment == 'prod')
       )
     runs-on: ubuntu-latest
@@ -198,6 +209,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - uses: ./.github/actions/setup-infra
         with:
@@ -209,26 +222,26 @@ jobs:
       - name: Wait for this commit's app images
         run: |
           for i in $(seq 1 60); do
-            if docker manifest inspect "$APP_IMAGE_PREFIX/todo-backend:$GITHUB_SHA" > /dev/null 2>&1 &&
-               docker manifest inspect "$APP_IMAGE_PREFIX/todo-frontend:$GITHUB_SHA" > /dev/null 2>&1; then
-              echo "Images for ${GITHUB_SHA::7} are ready"; exit 0
+            if docker manifest inspect "$APP_IMAGE_PREFIX/todo-backend:$DEPLOY_SHA" > /dev/null 2>&1 &&
+               docker manifest inspect "$APP_IMAGE_PREFIX/todo-frontend:$DEPLOY_SHA" > /dev/null 2>&1; then
+              echo "Images for ${DEPLOY_SHA::7} are ready"; exit 0
             fi
             echo "Waiting for images ($i/60)..."; sleep 15
           done
-          echo "::error::No app images for $GITHUB_SHA after 15 minutes. Did the CI/CD workflow fail?"
+          echo "::error::No app images for $DEPLOY_SHA after 15 minutes. Did the CI/CD workflow fail?"
           exit 1
 
       - name: Build / update prod
         id: up
         env:
           ADMIN_SSH_CIDR: ${{ secrets.ADMIN_SSH_CIDR }}
-          APP_IMAGE_TAG: ${{ github.sha }}
+          APP_IMAGE_TAG: ${{ env.DEPLOY_SHA }}
           MONGODB_URI: ${{ secrets.MONGODB_URI }} # the prod environment's secret (Atlas)
         run: |
           scripts/env.sh up prod --yes
           ip="$(terraform -chdir=infra/terraform output -raw public_ip)"
           echo "url=http://$ip" >> "$GITHUB_OUTPUT"
-          echo "### prod is live at http://$ip (version \`${GITHUB_SHA::7}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### prod is live at http://$ip (version \`${DEPLOY_SHA::7}\`)" >> "$GITHUB_STEP_SUMMARY"
 
   # ------------------------------------------------------------------ delete
   destroy:
@@ -247,6 +260,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - uses: ./.github/actions/setup-infra
         with:
