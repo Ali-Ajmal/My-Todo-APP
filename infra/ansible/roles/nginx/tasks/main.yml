@@ -1,0 +1,38 @@
+# Nginx on the host: the only public entry point. It forwards requests to the containers.
+- name: Install Nginx
+  ansible.builtin.apt:
+    name: nginx
+    state: present
+
+# template = copy a file, filling in {{ variables }} first.
+# "notify" queues the handler; it runs once at the end, and ONLY if this file changed.
+- name: Install the todo-app site config
+  ansible.builtin.template:
+    src: todo-app.conf.j2
+    dest: /etc/nginx/sites-available/todo-app
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Enable the todo-app site
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/todo-app
+    dest: /etc/nginx/sites-enabled/todo-app
+    state: link
+  notify: Reload nginx
+
+- name: Disable the default "Welcome to nginx" site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+- name: Start Nginx now and on every boot
+  ansible.builtin.service:
+    name: nginx
+    state: started
+    enabled: true
+
+# Handlers normally wait until the END of the play. The app role's health check goes
+# through Nginx, so the new config must be live before then: run queued handlers now.
+- name: Apply Nginx config changes now
+  ansible.builtin.meta: flush_handlers

@@ -1,0 +1,3 @@
+# DEV: MongoDB runs as a container on the same VM. Free, and wiped with the VM.
+use_local_mongo: true
+mongodb_uri: ""

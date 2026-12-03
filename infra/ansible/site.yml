@@ -1,0 +1,25 @@
+# The playbook: turns a fresh Ubuntu VM into a running todo-app server.
+#   ansible-playbook -i inventory/dev.yml site.yml
+# Safe to run any number of times: each task only changes what isn't already right.
+- name: Configure todo-app server
+  hosts: all
+  become: true # run tasks as root (sudo)
+
+  pre_tasks:
+    # Fail fast with a clear message instead of half-configuring the server.
+    - name: Check required inputs
+      ansible.builtin.assert:
+        that:
+          - app_image_tag | length > 0
+          - use_local_mongo or (mongodb_uri | length > 0)
+        fail_msg: >-
+          Set APP_IMAGE_TAG (a git commit SHA built by CI, e.g. $(git rev-parse origin/main))
+          and, for prod, MONGODB_URI (your Atlas connection string).
+        quiet: true
+
+  # Run in this order: base system -> Docker -> Nginx -> the app.
+  roles:
+    - common
+    - docker
+    - nginx
+    - app

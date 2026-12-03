@@ -1,0 +1,13 @@
+# Variables for EVERY environment. dev.yml / prod.yml override or add to these.
+# (group_vars/<name>.yml applies to hosts in the inventory group <name>; "all" = every host.)
+
+app_dir: /opt/todo-app
+db_name: todoapp
+
+# Docker images built and pushed by the existing GitHub Actions pipeline.
+app_image_prefix: ghcr.io/ali-ajmal/my-todo-app
+# Which build to run: the git commit SHA (the pipeline tags images with it).
+app_image_tag: "{{ lookup('ansible.builtin.env', 'APP_IMAGE_TAG') }}"
+
+# t3.micro has only ~1 GB RAM; swap stops MongoDB + Node from running out of memory.
+swap_size: 1G

@@ -1,0 +1,46 @@
+# The todo app itself: write its config files, then start the containers.
+- name: Create the app directory
+  ansible.builtin.file:
+    path: "{{ app_dir }}"
+    state: directory
+    owner: ubuntu
+    group: ubuntu
+    mode: "0755"
+
+# app.env holds the database connection string, so: readable by root only,
+# and no_log stops Ansible from printing its contents (the Atlas password).
+- name: Write the app environment file
+  ansible.builtin.template:
+    src: app.env.j2
+    dest: "{{ app_dir }}/app.env"
+    mode: "0600"
+  no_log: true
+
+- name: Write the Docker Compose file
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ app_dir }}/docker-compose.yml"
+    mode: "0644"
+
+# Like "docker compose up -d", but idempotent: containers are only recreated when the
+# image tag or config changed. remove_orphans deletes containers no longer in the file.
+- name: Start the containers
+  community.docker.docker_compose_v2:
+    project_src: "{{ app_dir }}"
+    state: present
+    pull: missing
+    remove_orphans: true
+
+# Same idea as the health check in deploy/deploy.sh: through Nginx, the path users take,
+# and it must report the version we just deployed.
+- name: Wait until the app is healthy and running the new version
+  ansible.builtin.uri:
+    url: http://localhost/health
+    return_content: true
+  register: health
+  until:
+    - health.status == 200
+    - health.json.status == "ok"
+    - health.json.version == app_image_tag
+  retries: 30
+  delay: 3

@@ -1,0 +1,39 @@
+# Base system preparation.
+
+# On first boot, cloud-init runs apt in the background. If we run apt at the same time
+# we hit "Could not get lock /var/lib/dpkg/lock". So wait until cloud-init is finished.
+- name: Wait for cloud-init to finish first-boot setup
+  ansible.builtin.command: cloud-init status --wait
+  changed_when: false # only waits, never changes anything
+
+- name: Refresh apt package list (at most once an hour)
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+# --- Swap file -------------------------------------------------------------------
+# "creates:" makes the command idempotent: skipped if /swapfile already exists.
+- name: Create swap file
+  ansible.builtin.command: fallocate -l {{ swap_size }} /swapfile
+  args:
+    creates: /swapfile
+  register: swapfile
+
+- name: Restrict swap file permissions
+  ansible.builtin.file:
+    path: /swapfile
+    mode: "0600"
+
+# These two only run when the file was just created (swapfile.changed).
+- name: Format swap file
+  ansible.builtin.command: mkswap /swapfile
+  when: swapfile.changed
+
+- name: Enable swap now
+  ansible.builtin.command: swapon /swapfile
+  when: swapfile.changed
+
+- name: Enable swap on every boot
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: /swapfile none swap sw 0 0

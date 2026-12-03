@@ -1,0 +1,13 @@
+# Handlers run at the end of the play, once, and only if something notified them.
+# Both listen to "Reload nginx" and run in this order: test the config first, so a typo
+# fails the run instead of taking the site down.
+- name: Test nginx config
+  ansible.builtin.command: nginx -t
+  changed_when: false
+  listen: Reload nginx
+
+- name: Reload nginx service
+  ansible.builtin.service:
+    name: nginx
+    state: reloaded
+  listen: Reload nginx

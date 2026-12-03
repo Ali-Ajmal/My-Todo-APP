@@ -1,0 +1,6 @@
+# PROD: data lives in MongoDB Atlas, so it survives VM rebuilds.
+use_local_mongo: false
+
+# The connection string contains a password, so it is NEVER written in this file.
+# It's read from the MONGODB_URI environment variable (a GitHub secret in CI).
+mongodb_uri: "{{ lookup('ansible.builtin.env', 'MONGODB_URI') }}"
