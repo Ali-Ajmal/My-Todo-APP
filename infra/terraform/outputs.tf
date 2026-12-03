@@ -15,6 +15,11 @@ output "public_ip" {
   value       = local.public_ip
 }
 
+output "security_group_id" {
+  description = "Firewall ID; CI uses it to open SSH for its runner during a run"
+  value       = aws_security_group.web.id
+}
+
 output "instance_id" {
   value = aws_instance.app.id
 }

@@ -1,0 +1,54 @@
+# A reusable "composite action": the setup steps every infra job needs, written once.
+# Used from a workflow with:  - uses: ./.github/actions/setup-infra
+name: Set up infra tools
+description: Install Terraform and Ansible, log in to AWS with OIDC, install the SSH key
+
+inputs:
+  aws-role-arn:
+    description: IAM role to assume (created by infra/bootstrap/github-oidc.tf)
+    required: true
+  aws-region:
+    description: AWS region
+    required: true
+  ssh-private-key:
+    description: Private SSH key Ansible logs in with
+    required: true
+  terraform-version:
+    description: Terraform version (same as on your laptop)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        # The wrapper adds extra output that breaks "terraform output -raw" in scripts.
+        terraform_wrapper: false
+
+    - name: Install Ansible
+      shell: bash
+      run: |
+        pipx install ansible-core
+        ansible-galaxy collection install -r infra/ansible/requirements.yml
+
+    # OIDC: trade GitHub's signed token for temporary AWS keys (valid 1 hour).
+    # No AWS access keys are stored anywhere in GitHub.
+    - uses: aws-actions/configure-aws-credentials@v5
+      with:
+        role-to-assume: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        role-session-name: github-${{ github.run_id }}
+
+    # Terraform uploads the public key; Ansible logs in with the private key.
+    # The public key is derived from the private one, with the same "todo-app" comment
+    # as on your laptop, so Terraform sees the identical key and changes nothing.
+    - name: Install SSH key
+      shell: bash
+      env:
+        SSH_PRIVATE_KEY: ${{ inputs.ssh-private-key }}
+      run: |
+        mkdir -p ~/.ssh && chmod 700 ~/.ssh
+        printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/todo-app
+        chmod 600 ~/.ssh/todo-app
+        ssh-keygen -y -f ~/.ssh/todo-app | awk '{print $1" "$2" todo-app"}' > ~/.ssh/todo-app.pub

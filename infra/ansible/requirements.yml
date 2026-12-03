@@ -1,0 +1,7 @@
+# Ansible collections the playbook needs. Install with:
+#   ansible-galaxy collection install -r requirements.yml
+# (Your laptop has the full "ansible" package, which already includes these;
+#  CI installs the smaller "ansible-core" plus only what's listed here.)
+collections:
+  - name: community.docker # docker_compose_v2 module (app role)
+    version: ">=4.0.0"

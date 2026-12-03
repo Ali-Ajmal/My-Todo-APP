@@ -36,7 +36,9 @@ fail() { echo -e "\033[1;31mERROR: $*\033[0m" >&2; exit 1; }
 tf() { terraform -chdir="$TF_DIR" "$@"; }
 
 # ---------- checks: fail early with a clear message ----------
-for cmd in terraform ansible-playbook aws curl git; do
+REQUIRED=(terraform aws curl git)
+[[ "$ACTION" == "up" ]] && REQUIRED+=(ansible-playbook)   # only "up" runs Ansible
+for cmd in "${REQUIRED[@]}"; do
   command -v "$cmd" >/dev/null || fail "'$cmd' is not installed (see step 1)."
 done
 [[ -f "$SSH_KEY.pub" ]] || fail "SSH key $SSH_KEY.pub not found. Create it once: ssh-keygen -t ed25519 -f $SSH_KEY"
@@ -45,9 +47,14 @@ aws sts get-caller-identity >/dev/null 2>&1 || fail "Not logged in to AWS (aws s
 SECONDS=0   # bash built-in timer, used for the "took N min" message
 
 # ---------- Terraform setup (all actions) ----------
-# Only your current IP may SSH in. Passed as TF_VAR_* so it never lands in git.
-MY_IP="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')"
-export TF_VAR_ssh_allowed_cidrs="[\"$MY_IP/32\"]"
+# Who may SSH in permanently: your own IP. Passed as TF_VAR_* so it never lands in git.
+#   - On your laptop: detected automatically.
+#   - In CI: the runner's IP is NOT yours, so it comes from the ADMIN_SSH_CIDR secret.
+if [[ -z "${ADMIN_SSH_CIDR:-}" ]]; then
+  [[ "${CI:-}" == "true" ]] && fail "ADMIN_SSH_CIDR is not set (GitHub secret missing?)."
+  ADMIN_SSH_CIDR="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32"
+fi
+export TF_VAR_ssh_allowed_cidrs="[\"$ADMIN_SSH_CIDR\"]"
 
 log "[$ENV] Connecting to remote state (envs/$ENV.s3.tfbackend)"
 # -reconfigure: switch cleanly between dev and prod state in the same folder
@@ -88,6 +95,19 @@ up)
   log "[$ENV] Terraform: network, firewall, VM"
   tf apply "${TF_VARS[@]}" "${APPROVE[@]}"
   PUBLIC_IP="$(tf output -raw public_ip)"
+
+  # In CI (GitHub sets CI=true) the runner has a random IP that the firewall doesn't allow.
+  # Open SSH for exactly that IP, only for this run. The trap closes it again when the
+  # script exits, whether it succeeded or failed. Terraform doesn't track this rule, so it
+  # never shows up as drift in a plan.
+  if [[ "${CI:-}" == "true" ]]; then
+    SG_ID="$(tf output -raw security_group_id)"
+    RUNNER_CIDR="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32"
+    SSH_RULE="IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$RUNNER_CIDR,Description=temporary-ci-runner}]"
+    log "[$ENV] Temporarily allowing SSH from this CI runner"
+    aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --ip-permissions "$SSH_RULE" >/dev/null 2>&1 || true
+    trap 'aws ec2 revoke-security-group-ingress --group-id "$SG_ID" --ip-permissions "$SSH_RULE" >/dev/null 2>&1 || true' EXIT
+  fi
 
   # 2. Inventory, generated from Terraform's output (no hand-typed IPs)
   log "[$ENV] Writing Ansible inventory for $PUBLIC_IP"

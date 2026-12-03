@@ -1,0 +1,263 @@
+name: Infrastructure
+
+# Pull request -> check the code and show the Terraform plan for dev and prod (changes nothing)
+# Push to main -> build/update dev automatically, then prod after a manual approval
+# Run workflow -> build ("up") or delete ("down") one environment on demand
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - "scripts/env.sh"
+      - ".github/workflows/infra.yml"
+      - ".github/actions/setup-infra/**"
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "scripts/env.sh"
+      - ".github/workflows/infra.yml"
+      - ".github/actions/setup-infra/**"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "up = build or update, down = delete everything"
+        type: choice
+        options: [up, down]
+        default: up
+      environment:
+        description: Environment
+        type: choice
+        options: [dev, prod]
+        default: dev
+
+# Least privilege: jobs that need more ask for it themselves.
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: eu-north-1
+  TERRAFORM_VERSION: 1.17.3
+  TF_IN_AUTOMATION: "true" # shorter output, no "now run terraform apply" hints
+  TF_CLI_ARGS: "-no-color" # readable logs (no colour escape codes)
+  APP_IMAGE_PREFIX: ghcr.io/ali-ajmal/my-todo-app
+
+defaults:
+  run:
+    shell: bash # = bash -eo pipefail: any failing command, even in a pipe, fails the step
+
+jobs:
+  # ------------------------------------------------------------------ no AWS access
+  check:
+    name: Lint & validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform format
+        run: terraform fmt -check -recursive -diff infra
+
+      - name: Terraform validate
+        run: |
+          for dir in infra/bootstrap infra/terraform; do
+            echo "== $dir"
+            terraform -chdir="$dir" init -backend=false -input=false > /dev/null
+            terraform -chdir="$dir" validate
+          done
+
+      - name: Install Ansible
+        run: |
+          pipx install ansible-core
+          ansible-galaxy collection install -r infra/ansible/requirements.yml
+
+      - name: Ansible syntax check
+        working-directory: infra/ansible
+        run: |
+          printf 'dev:\n  hosts:\n    app:\n      ansible_host: 127.0.0.1\n' > /tmp/inventory.yml
+          ANSIBLE_CONFIG=ansible.cfg ansible-playbook -i /tmp/inventory.yml site.yml --syntax-check
+
+  # ------------------------------------------------------------------ pull requests
+  plan:
+    name: Plan (${{ matrix.environment }})
+    needs: check
+    # Forks get no secrets and no AWS access, so only plan PRs from this repo.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # allows requesting the GitHub OIDC token that AWS trusts
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, prod]
+    # Never run two Terraform jobs on the same state at once; queue instead.
+    concurrency:
+      group: infra-${{ matrix.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-infra
+        with:
+          aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          terraform-version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform plan
+        env:
+          ADMIN_SSH_CIDR: ${{ secrets.ADMIN_SSH_CIDR }}
+        run: |
+          scripts/env.sh plan ${{ matrix.environment }} | tee plan.txt
+          # One-line result on the run's summary page (the full plan is in the log above).
+          result="$(grep -E '^(Plan:|No changes)' plan.txt | head -1 || true)"
+          echo "### ${{ matrix.environment }}: ${result:-see log}" >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------ deploy
+  dev:
+    name: Deploy dev
+    needs: check
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'up' && inputs.environment == 'dev')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The environment does two things: the OIDC token says "environment:dev" (which the
+    # AWS role trusts), and GitHub shows the deployment on the repo's Environments page.
+    environment:
+      name: dev
+      url: ${{ steps.up.outputs.url }}
+    concurrency:
+      group: infra-dev
+      cancel-in-progress: false # cancelling Terraform mid-apply can leave a stuck state lock
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-infra
+        with:
+          aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          terraform-version: ${{ env.TERRAFORM_VERSION }}
+
+      # The CI/CD workflow builds the app images for this commit at the same time.
+      # Wait for them rather than deploying an image that doesn't exist yet.
+      - name: Wait for this commit's app images
+        run: |
+          for i in $(seq 1 60); do
+            if docker manifest inspect "$APP_IMAGE_PREFIX/todo-backend:$GITHUB_SHA" > /dev/null 2>&1 &&
+               docker manifest inspect "$APP_IMAGE_PREFIX/todo-frontend:$GITHUB_SHA" > /dev/null 2>&1; then
+              echo "Images for ${GITHUB_SHA::7} are ready"; exit 0
+            fi
+            echo "Waiting for images ($i/60)..."; sleep 15
+          done
+          echo "::error::No app images for $GITHUB_SHA after 15 minutes. Did the CI/CD workflow fail?"
+          exit 1
+
+      - name: Build / update dev
+        id: up
+        env:
+          ADMIN_SSH_CIDR: ${{ secrets.ADMIN_SSH_CIDR }}
+          APP_IMAGE_TAG: ${{ github.sha }}
+        run: |
+          scripts/env.sh up dev --yes
+          ip="$(terraform -chdir=infra/terraform output -raw public_ip)"
+          echo "url=http://$ip" >> "$GITHUB_OUTPUT"
+          echo "### dev is live at http://$ip (version \`${GITHUB_SHA::7}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+  prod:
+    name: Deploy prod
+    needs: [check, dev]
+    # Push: only after dev succeeded. Manual run: dev is skipped, so check it explicitly.
+    if: >-
+      !cancelled() && needs.check.result == 'success' && (
+        (github.event_name == 'push' && needs.dev.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.action == 'up' && inputs.environment == 'prod')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Required reviewers are set on this environment: the job waits here for your approval.
+    # Only then are the prod secrets (MONGODB_URI) released to it.
+    environment:
+      name: prod
+      url: ${{ steps.up.outputs.url }}
+    concurrency:
+      group: infra-prod
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-infra
+        with:
+          aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          terraform-version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Wait for this commit's app images
+        run: |
+          for i in $(seq 1 60); do
+            if docker manifest inspect "$APP_IMAGE_PREFIX/todo-backend:$GITHUB_SHA" > /dev/null 2>&1 &&
+               docker manifest inspect "$APP_IMAGE_PREFIX/todo-frontend:$GITHUB_SHA" > /dev/null 2>&1; then
+              echo "Images for ${GITHUB_SHA::7} are ready"; exit 0
+            fi
+            echo "Waiting for images ($i/60)..."; sleep 15
+          done
+          echo "::error::No app images for $GITHUB_SHA after 15 minutes. Did the CI/CD workflow fail?"
+          exit 1
+
+      - name: Build / update prod
+        id: up
+        env:
+          ADMIN_SSH_CIDR: ${{ secrets.ADMIN_SSH_CIDR }}
+          APP_IMAGE_TAG: ${{ github.sha }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI }} # the prod environment's secret (Atlas)
+        run: |
+          scripts/env.sh up prod --yes
+          ip="$(terraform -chdir=infra/terraform output -raw public_ip)"
+          echo "url=http://$ip" >> "$GITHUB_OUTPUT"
+          echo "### prod is live at http://$ip (version \`${GITHUB_SHA::7}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+  # ------------------------------------------------------------------ delete
+  destroy:
+    name: Destroy ${{ inputs.environment }}
+    needs: check
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'down'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Same environment as the deploy job: destroying prod also needs your approval.
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: infra-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-infra
+        with:
+          aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          terraform-version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Destroy ${{ inputs.environment }}
+        env:
+          ADMIN_SSH_CIDR: ${{ secrets.ADMIN_SSH_CIDR }}
+        run: |
+          scripts/env.sh down ${{ inputs.environment }} --yes
+          echo "### ${{ inputs.environment }} deleted" >> "$GITHUB_STEP_SUMMARY"
