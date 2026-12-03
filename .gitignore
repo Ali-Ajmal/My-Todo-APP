@@ -4,3 +4,12 @@ dist/
 *.pem
 *.log
 .DS_Store
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+*.auto.tfvars
+# Generated from terraform output by scripts/env.sh
+infra/ansible/inventory/
+.vault_pass

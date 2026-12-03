@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# One command to build or delete a whole environment.
+#
+#   scripts/env.sh up   <dev|prod> [--yes]   Terraform builds -> Ansible configures -> health check
+#   scripts/env.sh down <dev|prod> [--yes]   Terraform deletes everything
+#   scripts/env.sh plan <dev|prod>           Show what Terraform would change (changes nothing)
+#
+#   --yes  skip the "are you sure?" prompts (used by CI)
+#
+# Environment variables:
+#   APP_IMAGE_TAG  image tag to deploy (default: latest commit on origin/main)
+#   MONGODB_URI    Atlas connection string, required for "up prod"
+set -euo pipefail
+
+# ---------- arguments ----------
+ACTION="${1:-}"
+ENV="${2:-}"
+AUTO_APPROVE=false
+[[ "${3:-}" == "--yes" ]] && AUTO_APPROVE=true
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[[ "$ACTION" =~ ^(up|down|plan)$ ]] || usage
+[[ "$ENV" =~ ^(dev|prod)$ ]] || usage
+
+# ---------- paths ----------
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TF_DIR="$ROOT/infra/terraform"
+ANSIBLE_DIR="$ROOT/infra/ansible"
+INVENTORY="$ANSIBLE_DIR/inventory/$ENV.yml"
+SSH_KEY="$HOME/.ssh/todo-app"
+
+log()  { echo -e "\n\033[1;34m==> $*\033[0m"; }
+fail() { echo -e "\033[1;31mERROR: $*\033[0m" >&2; exit 1; }
+
+# Terraform from the repo root: -chdir points it at the infra/terraform folder.
+tf() { terraform -chdir="$TF_DIR" "$@"; }
+
+# ---------- checks: fail early with a clear message ----------
+REQUIRED=(terraform aws curl git)
+[[ "$ACTION" == "up" ]] && REQUIRED+=(ansible-playbook)   # only "up" runs Ansible
+for cmd in "${REQUIRED[@]}"; do
+  command -v "$cmd" >/dev/null || fail "'$cmd' is not installed (see step 1)."
+done
+[[ -f "$SSH_KEY.pub" ]] || fail "SSH key $SSH_KEY.pub not found. Create it once: ssh-keygen -t ed25519 -f $SSH_KEY"
+aws sts get-caller-identity >/dev/null 2>&1 || fail "Not logged in to AWS (aws sts get-caller-identity failed)."
+
+SECONDS=0   # bash built-in timer, used for the "took N min" message
+
+# ---------- Terraform setup (all actions) ----------
+# Who may SSH in permanently: your own IP. Passed as TF_VAR_* so it never lands in git.
+#   - On your laptop: detected automatically.
+#   - In CI: the runner's IP is NOT yours, so it comes from the ADMIN_SSH_CIDR secret.
+if [[ -z "${ADMIN_SSH_CIDR:-}" ]]; then
+  [[ "${CI:-}" == "true" ]] && fail "ADMIN_SSH_CIDR is not set (GitHub secret missing?)."
+  ADMIN_SSH_CIDR="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32"
+fi
+export TF_VAR_ssh_allowed_cidrs="[\"$ADMIN_SSH_CIDR\"]"
+
+log "[$ENV] Connecting to remote state (envs/$ENV.s3.tfbackend)"
+# -reconfigure: switch cleanly between dev and prod state in the same folder
+tf init -input=false -reconfigure -backend-config="envs/$ENV.s3.tfbackend" >/dev/null
+
+TF_VARS=(-input=false -var-file="envs/$ENV.tfvars")
+APPROVE=()
+$AUTO_APPROVE && APPROVE=(-auto-approve)
+
+case "$ACTION" in
+
+# ======================================================================
+plan)
+  tf plan "${TF_VARS[@]}"
+  ;;
+
+# ======================================================================
+down)
+  log "[$ENV] Destroying all resources"
+  tf destroy "${TF_VARS[@]}" "${APPROVE[@]}"
+  rm -f "$INVENTORY"
+  log "[$ENV] Deleted in $((SECONDS / 60))m $((SECONDS % 60))s"
+  ;;
+
+# ======================================================================
+up)
+  # Which app version to deploy: the commit CI last built images for.
+  if [[ -z "${APP_IMAGE_TAG:-}" ]]; then
+    git -C "$ROOT" fetch --quiet origin main
+    APP_IMAGE_TAG="$(git -C "$ROOT" rev-parse origin/main)"
+  fi
+  export APP_IMAGE_TAG
+  if [[ "$ENV" == "prod" && -z "${MONGODB_URI:-}" ]]; then
+    fail "prod needs MONGODB_URI (your Atlas connection string): export MONGODB_URI='mongodb+srv://...'"
+  fi
+
+  # 1. Infrastructure
+  log "[$ENV] Terraform: network, firewall, VM"
+  tf apply "${TF_VARS[@]}" "${APPROVE[@]}"
+  PUBLIC_IP="$(tf output -raw public_ip)"
+
+  # In CI (GitHub sets CI=true) the runner has a random IP that the firewall doesn't allow.
+  # Open SSH for exactly that IP, only for this run. The trap closes it again when the
+  # script exits, whether it succeeded or failed. Terraform doesn't track this rule, so it
+  # never shows up as drift in a plan.
+  if [[ "${CI:-}" == "true" ]]; then
+    SG_ID="$(tf output -raw security_group_id)"
+    RUNNER_CIDR="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')/32"
+    SSH_RULE="IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$RUNNER_CIDR,Description=temporary-ci-runner}]"
+    log "[$ENV] Temporarily allowing SSH from this CI runner"
+    aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --ip-permissions "$SSH_RULE" >/dev/null 2>&1 || true
+    trap 'aws ec2 revoke-security-group-ingress --group-id "$SG_ID" --ip-permissions "$SSH_RULE" >/dev/null 2>&1 || true' EXIT
+  fi
+
+  # 2. Inventory, generated from Terraform's output (no hand-typed IPs)
+  log "[$ENV] Writing Ansible inventory for $PUBLIC_IP"
+  mkdir -p "$(dirname "$INVENTORY")"
+  cat > "$INVENTORY" <<EOF
+# Generated by scripts/env.sh from terraform output. Do not edit.
+$ENV:
+  hosts:
+    app:
+      ansible_host: $PUBLIC_IP
+EOF
+
+  # 3. Configuration
+  # ansible.cfg must be named explicitly: Ansible ignores it in world-writable
+  # folders such as /mnt/c under WSL.
+  export ANSIBLE_CONFIG="$ANSIBLE_DIR/ansible.cfg"
+  export PYTHONWARNINGS="ignore::UserWarning"
+
+  log "[$ENV] Waiting for SSH on the VM (a new VM needs ~30s to boot)"
+  ansible -i "$INVENTORY" all -m ansible.builtin.wait_for_connection -a "timeout=300" >/dev/null
+
+  log "[$ENV] Ansible: Docker, Nginx, app (version ${APP_IMAGE_TAG:0:7})"
+  ansible-playbook -i "$INVENTORY" "$ANSIBLE_DIR/site.yml"
+
+  # 4. Final check from OUTSIDE, the way a user reaches the app
+  log "[$ENV] Public health check"
+  curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "http://$PUBLIC_IP/health"
+  echo
+
+  log "[$ENV] Ready in $((SECONDS / 60))m $((SECONDS % 60))s  ->  http://$PUBLIC_IP"
+  if [[ "$ENV" == "prod" ]]; then
+    echo "Reminder: $PUBLIC_IP must be in MongoDB Atlas -> Network Access (it's an Elastic IP, so add it once)."
+  fi
+  ;;
+esac

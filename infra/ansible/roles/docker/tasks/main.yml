@@ -1,0 +1,21 @@
+# Docker engine + Compose plugin (same packages as the old deploy/setup-ec2.sh).
+# "state: present" = install if missing, do nothing if already installed.
+- name: Install Docker and the Compose plugin
+  ansible.builtin.apt:
+    name:
+      - docker.io
+      - docker-compose-v2
+    state: present
+
+- name: Start Docker now and on every boot
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: true
+
+# Lets you run "docker ps" without sudo when you SSH in. (Ansible itself uses sudo.)
+- name: Add the ubuntu user to the docker group
+  ansible.builtin.user:
+    name: ubuntu
+    groups: docker
+    append: true

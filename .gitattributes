@@ -1,4 +1,11 @@
 # Shell scripts and server config must keep Unix line endings, even on Windows
-*.sh   text eol=lf
-*.conf text eol=lf
-*.yml  text eol=lf
+*.sh        text eol=lf
+*.conf      text eol=lf
+*.yml       text eol=lf
+# Infrastructure code: templates are copied to Linux servers (a stray \r in app.env
+# would break the MongoDB connection string), and Terraform/Ansible run on Linux.
+*.j2        text eol=lf
+*.cfg       text eol=lf
+*.tf        text eol=lf
+*.tfvars    text eol=lf
+*.tfbackend text eol=lf

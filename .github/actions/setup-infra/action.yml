@@ -1,0 +1,81 @@
+# A reusable "composite action": the setup steps every infra job needs, written once.
+# Used from a workflow with:  - uses: ./.github/actions/setup-infra
+name: Set up infra tools
+description: Install Terraform and Ansible, log in to AWS with OIDC, install the SSH key
+
+inputs:
+  aws-role-arn:
+    description: IAM role to assume (created by infra/bootstrap/github-oidc.tf)
+    required: true
+  aws-region:
+    description: AWS region
+    required: true
+  ssh-private-key:
+    description: Private SSH key Ansible logs in with
+    required: true
+  terraform-version:
+    description: Terraform version (same as on your laptop)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        # The wrapper adds extra output that breaks "terraform output -raw" in scripts.
+        terraform_wrapper: false
+
+    - name: Install Ansible
+      shell: bash
+      run: |
+        pipx install ansible-core
+        ansible-galaxy collection install -r infra/ansible/requirements.yml
+
+    # Debug aid: print the claims inside GitHub's OIDC token (NOT the token itself).
+    # If AWS says "Not authorized to perform sts:AssumeRoleWithWebIdentity", compare the
+    # "sub" printed here with the patterns in infra/bootstrap/github-oidc.tf.
+    - name: Show OIDC token claims
+      shell: bash
+      run: |
+        token="$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)"
+        payload="$(cut -d. -f2 <<< "$token" | tr '_-' '/+')"
+        while (( ${#payload} % 4 )); do payload+="="; done
+        claims="$(base64 -d <<< "$payload")"
+        jq '{sub, aud, iss, repository, environment, event_name}' <<< "$claims"
+        echo "::notice title=OIDC token::sub=$(jq -r .sub <<< "$claims") aud=$(jq -r .aud <<< "$claims")"
+
+    # OIDC: trade GitHub's signed token for temporary AWS keys (valid 1 hour).
+    # No AWS access keys are stored anywhere in GitHub.
+    - uses: aws-actions/configure-aws-credentials@v5
+      with:
+        role-to-assume: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        role-session-name: github-${{ github.run_id }}
+
+    # Terraform uploads the public key; Ansible logs in with the private key.
+    # The public key is derived from the private one, with the same "todo-app" comment
+    # as on your laptop, so Terraform sees the identical key and changes nothing.
+    - name: Install SSH key
+      shell: bash
+      env:
+        SSH_PRIVATE_KEY: ${{ inputs.ssh-private-key }}
+      run: |
+        mkdir -p ~/.ssh && chmod 700 ~/.ssh
+        # Clean up copy-paste damage: Windows line endings (\r) and the trailing spaces
+        # terminal windows add to each line. Either one makes the key unreadable.
+        printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' | sed 's/[[:space:]]*$//' > ~/.ssh/todo-app
+        chmod 600 ~/.ssh/todo-app
+        if ! ssh-keygen -y -f ~/.ssh/todo-app > /dev/null 2>&1; then
+          # Describe the secret's SHAPE without revealing it. A good ed25519 key is
+          # 7 lines / ~399 bytes, starting and ending with the BEGIN/END lines.
+          k=~/.ssh/todo-app
+          echo "Secret shape: $(wc -l < $k) lines, $(wc -c < $k) bytes"
+          grep -q -- '-----BEGIN OPENSSH PRIVATE KEY-----' $k && echo "BEGIN line: found" || echo "BEGIN line: MISSING"
+          grep -q -- '-----END OPENSSH PRIVATE KEY-----' $k && echo "END line: found" || echo "END line: MISSING"
+          grep -q 'ssh-ed25519 ' $k && echo "Looks like the PUBLIC key (.pub) was pasted, not the private one"
+          echo "::error::SSH_PRIVATE_KEY is not a valid private key. Re-create the secret with: cat ~/.ssh/todo-app | clip.exe  (then paste), including the BEGIN/END lines."
+          exit 1
+        fi
+        ssh-keygen -y -f ~/.ssh/todo-app | awk '{print $1" "$2" todo-app"}' > ~/.ssh/todo-app.pub

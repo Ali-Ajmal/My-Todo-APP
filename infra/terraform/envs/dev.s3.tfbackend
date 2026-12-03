@@ -1,0 +1,7 @@
+# Where DEV's state lives.
+#   terraform init -reconfigure -backend-config=envs/dev.s3.tfbackend
+bucket       = "todo-app-tfstate-740104998565"
+key          = "todo-app/dev/terraform.tfstate"
+region       = "eu-north-1"
+encrypt      = true
+use_lockfile = true # S3 lock file: two applies can't run at the same time
