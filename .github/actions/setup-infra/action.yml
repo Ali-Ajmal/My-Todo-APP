@@ -32,6 +32,20 @@ runs:
         pipx install ansible-core
         ansible-galaxy collection install -r infra/ansible/requirements.yml
 
+    # Debug aid: print the claims inside GitHub's OIDC token (NOT the token itself).
+    # If AWS says "Not authorized to perform sts:AssumeRoleWithWebIdentity", compare the
+    # "sub" printed here with the patterns in infra/bootstrap/github-oidc.tf.
+    - name: Show OIDC token claims
+      shell: bash
+      run: |
+        token="$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)"
+        payload="$(cut -d. -f2 <<< "$token" | tr '_-' '/+')"
+        while (( ${#payload} % 4 )); do payload+="="; done
+        claims="$(base64 -d <<< "$payload")"
+        jq '{sub, aud, iss, repository, environment, event_name}' <<< "$claims"
+        echo "::notice title=OIDC token::sub=$(jq -r .sub <<< "$claims") aud=$(jq -r .aud <<< "$claims")"
+
     # OIDC: trade GitHub's signed token for temporary AWS keys (valid 1 hour).
     # No AWS access keys are stored anywhere in GitHub.
     - uses: aws-actions/configure-aws-credentials@v5
