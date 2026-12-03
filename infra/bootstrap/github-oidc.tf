@@ -7,9 +7,13 @@
 # 4. The workflow trades the token for temporary keys that expire within an hour.
 
 variable "github_repo" {
-  description = "GitHub repository (owner/name) allowed to use the CI role. Case-sensitive."
+  # GitHub's token identifies the repo as  <owner>@<owner-id>/<repo>@<repo-id>.
+  # The numeric IDs never change and are never reused, so even if the account or repo
+  # were renamed and the old name re-registered by someone else, their tokens wouldn't match.
+  # To find them: the "Show OIDC token claims" step in CI prints the full "sub".
+  description = "GitHub repository allowed to use the CI role, as it appears in the OIDC sub claim. Case-sensitive."
   type        = string
-  default     = "Ali-Ajmal/My-Todo-APP"
+  default     = "Ali-Ajmal@126797433/My-Todo-APP@1480938882"
 }
 
 # "AWS, trust tokens issued by GitHub Actions." One per AWS account.
@@ -36,8 +40,8 @@ resource "aws_iam_role" "github_actions" {
         }
         # Only these situations in YOUR repo. A fork, another repo, or a random
         # branch gets "access denied". The "sub" claim GitHub sends looks like:
-        #   pull_request           -> repo:<repo>:pull_request
-        #   job with environment   -> repo:<repo>:environment:<name>
+        #   pull_request           -> repo:Ali-Ajmal@126797433/My-Todo-APP@1480938882:pull_request
+        #   job with environment   -> repo:Ali-Ajmal@126797433/My-Todo-APP@1480938882:environment:dev
         StringLike = {
           "token.actions.githubusercontent.com:sub" = [
             "repo:${var.github_repo}:pull_request",
