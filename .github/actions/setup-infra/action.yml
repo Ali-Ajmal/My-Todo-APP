@@ -63,6 +63,12 @@ runs:
         SSH_PRIVATE_KEY: ${{ inputs.ssh-private-key }}
       run: |
         mkdir -p ~/.ssh && chmod 700 ~/.ssh
-        printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/todo-app
+        # Clean up copy-paste damage: Windows line endings (\r) and the trailing spaces
+        # terminal windows add to each line. Either one makes the key unreadable.
+        printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' | sed 's/[[:space:]]*$//' > ~/.ssh/todo-app
         chmod 600 ~/.ssh/todo-app
+        if ! ssh-keygen -y -f ~/.ssh/todo-app > /dev/null 2>&1; then
+          echo "::error::SSH_PRIVATE_KEY is not a valid private key. Re-create the secret with: cat ~/.ssh/todo-app | clip.exe  (then paste), including the BEGIN/END lines."
+          exit 1
+        fi
         ssh-keygen -y -f ~/.ssh/todo-app | awk '{print $1" "$2" todo-app"}' > ~/.ssh/todo-app.pub
